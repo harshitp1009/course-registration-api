@@ -47,3 +47,11 @@ The HTTP suite uses unique synthetic student accounts and imports a synthetic ca
 ## Moodle submission
 
 Only submit `api_url.txt`, containing the bare Render service base URL, with no trailing slash or path. Add a truthful AI Interaction Log to the VPL Comments control. Source code and test logs are supporting files, not additional required VPL uploads. The published rubric allocates 25 points to auth, 20 to BOLA, 20 to RBAC, 20 to rate limiting and 15 to recommendations. Moodle displays the deadline as December 1, 2026 at 11:59 p.m. Toronto time, with three free evaluations and a 10% deduction per additional evaluation.
+
+## Verified on December 1, 2026
+
+- Local suite: 22 passed, 100% line coverage of main.py.
+- Local HTTP suite: 11 passed, 11 intentionally skipped process-internal tests.
+- Render HTTPS suite: 11 passed, 11 intentionally skipped process-internal tests.
+- GitHub Actions: formatting, coverage and HTTP integration steps all succeeded for implementation commit 393bcdb7d77904ca7c5628cf0ba1fa910b36bae3.
+- No Moodle submission or grader evaluation was performed.
