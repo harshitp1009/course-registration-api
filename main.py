@@ -1,12 +1,150 @@
+import os
 import re
-from collections import defaultdict
+import secrets
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from threading import Lock
+from zoneinfo import ZoneInfo
 
+import bcrypt
+import jwt
 from bs4 import BeautifulSoup
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 app = FastAPI()
+
+# One worker, as with the catalog and student stores from earlier phases.
+JWT_SECRET = os.environ.get("JWT_SECRET") or secrets.token_urlsafe(48)
+JWT_ALGORITHM = "HS256"
+bearer = HTTPBearer(auto_error=False)
+app.state.users = {
+    "admin": {
+        "password_hash": bcrypt.hashpw(b"admin", bcrypt.gensalt()),
+        "role": "admin",
+    }
+}
+app.state.audit_requests = {}
+user_lock = Lock()
+rate_lock = Lock()
+
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=72)
+
+
+def password_bytes(password):
+    encoded = password.encode("utf-8")
+    if len(encoded) > 72:
+        raise HTTPException(422, "Password must be at most 72 UTF-8 bytes")
+    return encoded
+
+
+def unauthorized():
+    return HTTPException(
+        status_code=401,
+        detail="Invalid credentials or access denied",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+@app.post("/api/v1/auth/register", status_code=201)
+def register(body: Credentials):
+    password = password_bytes(body.password)
+    with user_lock:
+        if body.username in app.state.users:
+            raise HTTPException(409, "Username already exists")
+        app.state.users[body.username] = {
+            "password_hash": bcrypt.hashpw(password, bcrypt.gensalt()),
+            "role": "student",
+        }
+    return {"status": "registered"}
+
+
+@app.post("/api/v1/auth/login")
+def login(body: Credentials):
+    password = password_bytes(body.password)
+    user = app.state.users.get(body.username)
+    if user is None or not bcrypt.checkpw(password, user["password_hash"]):
+        raise unauthorized()
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "sub": body.username,
+            "role": user["role"],
+            "iat": now,
+            "exp": now + timedelta(hours=1),
+        },
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
+    return {"access_token": token, "token_type": "bearer"}
+
+
+def decode_credentials(credentials):
+    if credentials is None:
+        raise unauthorized()
+    try:
+        claims = jwt.decode(
+            credentials.credentials,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["sub", "role", "exp"]},
+        )
+    except jwt.InvalidTokenError:
+        raise unauthorized()
+    user = app.state.users.get(claims["sub"])
+    if user is None or claims["role"] != user["role"]:
+        raise unauthorized()
+    return claims
+
+
+def authenticated(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    return decode_credentials(credentials)
+
+
+def require_owner(student_id: str, claims: dict = Depends(authenticated)):
+    # Importing somebody else's history is forbidden even for the admin account.
+    if claims["sub"] != student_id:
+        raise unauthorized()
+    return claims
+
+
+def require_owner_or_admin(student_id: str, claims: dict = Depends(authenticated)):
+    if claims["sub"] != student_id and claims["role"] != "admin":
+        raise unauthorized()
+    return claims
+
+
+def limit_audit(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+):
+    # Retain Phase 3's public audit endpoint; authenticated calls use JWT subject.
+    if credentials is not None:
+        key = ("subject", decode_credentials(credentials)["sub"])
+    else:
+        key = ("ip", request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    with rate_lock:
+        for old_key in list(app.state.audit_requests):
+            window = app.state.audit_requests[old_key]
+            while window and window[0] <= now - 60:
+                window.popleft()
+            if not window:
+                del app.state.audit_requests[old_key]
+        window = app.state.audit_requests.setdefault(key, deque())
+        if len(window) >= 10:
+            retry_after = max(1, int(60 - (now - window[0])) + 1)
+            raise HTTPException(
+                429, "Too many requests", headers={"Retry-After": str(retry_after)}
+            )
+        window.append(now)
+
 
 # Stores imported courses in memory
 courses = {}
@@ -206,7 +344,11 @@ def existing_student(student_id: str):
     return student
 
 
-@app.post("/api/v1/students/{student_id}/history/import", status_code=201)
+@app.post(
+    "/api/v1/students/{student_id}/history/import",
+    status_code=201,
+    dependencies=[Depends(require_owner)],
+)
 async def import_history(student_id: str, file: UploadFile = File(...)):
     content = await file.read()
     history = parse_transcript(content)
@@ -245,13 +387,24 @@ async def delete_plan(student: dict = Depends(existing_student)):
     student["plan"] = []
 
 
-@app.get("/api/v1/students/{student_id}/profile")
+@app.get(
+    "/api/v1/students/{student_id}/profile",
+    dependencies=[Depends(require_owner_or_admin)],
+)
 async def get_profile(student_id: str, student: dict = Depends(existing_student)):
     return {
         "student_id": student_id,
         "history": student["history"],
         "plan": student["plan"],
     }
+
+
+@app.get(
+    "/api/v1/students/{student_id}/plan",
+    dependencies=[Depends(require_owner_or_admin)],
+)
+def get_plan(student_id: str, student: dict = Depends(existing_student)):
+    return {"student_id": student_id, "planned_courses": student["plan"]}
 
 
 SEASON_ORDER = {"W": 0, "SP": 1, "S": 2, "F": 3}
@@ -271,7 +424,9 @@ def display_course_code(code):
     return re.sub(r"^([A-Z]+)([0-9])", r"\1-\2", code)
 
 
-@app.get("/api/v1/students/{student_id}/audit-report")
+@app.get(
+    "/api/v1/students/{student_id}/audit-report", dependencies=[Depends(limit_audit)]
+)
 async def audit_report(
     student_id: str, strict: bool = False, student: dict = Depends(existing_student)
 ):
@@ -349,3 +504,85 @@ async def audit_report(
             ),
         },
     }
+
+
+def next_term(term):
+    year, season = term
+    if season == SEASON_ORDER["F"]:
+        return year + 1, SEASON_ORDER["W"]
+    if season < SEASON_ORDER["S"]:
+        return year, SEASON_ORDER["S"]
+    return year, SEASON_ORDER["F"]
+
+
+def first_recommendation_term(history):
+    now = datetime.now(ZoneInfo("America/Toronto"))
+    season = "W" if now.month <= 4 else "S" if now.month <= 8 else "F"
+    start = (now.year % 100, SEASON_ORDER[season])
+    completed_terms = [
+        term_key(row["term"])
+        for row in history
+        if row["status"] == "Completed" and term_key(row["term"]) != UNKNOWN_TERM
+    ]
+    if completed_terms and max(completed_terms) >= start:
+        start = next_term(max(completed_terms))
+    return start
+
+
+@app.get(
+    "/api/v1/students/{student_id}/recommendations",
+    dependencies=[Depends(require_owner_or_admin)],
+)
+def recommendations(student_id: str, student: dict = Depends(existing_student)):
+    completed = {
+        normalize_course_code(row["course_code"])
+        for row in student["history"]
+        if row["status"] == "Completed"
+    }
+    remaining = set(courses) - completed
+    indegree = {code: 0 for code in remaining}
+    dependents = defaultdict(set)
+    missing = set()
+    for code in remaining:
+        for prerequisite in set(courses[code]["prerequisites"]) - completed:
+            if prerequisite not in remaining:
+                missing.add(prerequisite)
+                continue
+            indegree[code] += 1
+            dependents[prerequisite].add(code)
+    if missing:
+        raise HTTPException(
+            409,
+            {
+                "message": "Prerequisites absent from catalog",
+                "courses": sorted(missing),
+            },
+        )
+
+    # Kahn's algorithm: an entire ready layer finishes before the next term.
+    ready = sorted(code for code, degree in indegree.items() if degree == 0)
+    pathway = []
+    scheduled = 0
+    term = first_recommendation_term(student["history"])
+    seasons = {value: key for key, value in SEASON_ORDER.items()}
+    while ready:
+        pathway.append(
+            {
+                "term": f"{term[0]:02d}{seasons[term[1]]}",
+                "courses": [
+                    re.sub(r"^([A-Z]+)([0-9])", r"\1 \2", code) for code in ready
+                ],
+            }
+        )
+        scheduled += len(ready)
+        following = []
+        for code in ready:
+            for dependent in sorted(dependents[code]):
+                indegree[dependent] -= 1
+                if indegree[dependent] == 0:
+                    following.append(dependent)
+        ready = sorted(following)
+        term = next_term(term)
+    if scheduled != len(remaining):
+        raise HTTPException(409, "Catalog contains a prerequisite cycle")
+    return {"student_id": student_id, "recommended_pathway": pathway}

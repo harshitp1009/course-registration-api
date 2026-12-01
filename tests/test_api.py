@@ -1,4 +1,5 @@
 import os
+import uuid
 
 import httpx
 import pytest
@@ -45,6 +46,7 @@ def client():
             yield client
     else:
         app.state.students.clear()
+        app.state.audit_requests.clear()
         courses.clear()
         with TestClient(app) as client:
             yield client
@@ -65,7 +67,13 @@ def attempt(code, term, credits, status="Completed"):
 @pytest.fixture
 def student(client, request):
     assert upload(client, "/api/v1/admin/catalog/import", CATALOG).status_code == 200
-    path = f"/api/v1/students/{request.node.name}"
+    username = f"{request.node.name}_{uuid.uuid4().hex[:10]}"
+    credentials = {"username": username, "password": "TestPass1!"}
+    assert client.post("/api/v1/auth/register", json=credentials).status_code == 201
+    login = client.post("/api/v1/auth/login", json=credentials)
+    assert login.status_code == 200
+    client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+    path = f"/api/v1/students/{username}"
     response = upload(client, f"{path}/history/import", TRANSCRIPT)
     assert response.status_code == 201
     assert response.json()["past_courses_imported"] == 3

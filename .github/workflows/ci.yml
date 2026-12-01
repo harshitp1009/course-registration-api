@@ -1,4 +1,4 @@
-name: Phase 3 quality gate
+name: Phase 4 quality gate
 
 on:
   push:
